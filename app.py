@@ -28,7 +28,8 @@ from huggingface_hub import hf_hub_download, snapshot_download
 
 APP_ROOT = Path(__file__).resolve().parent
 HEARTLIB_SRC = APP_ROOT / "heartlib" / "src"
-if HEARTLIB_SRC.exists():
+HEARTLIB_PACKAGE_INIT = HEARTLIB_SRC / "heartlib" / "__init__.py"
+if HEARTLIB_PACKAGE_INIT.is_file():
     sys.path.insert(0, str(HEARTLIB_SRC))
 
 from heartlib import HeartMuLaGenPipeline
