@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 import threading
-from typing import Optional
 
 import torch
 
@@ -58,7 +57,6 @@ def flash_attn_llama_forward(self, x, *, mask=None, input_pos=None, **kwargs):
     if flash_attn_func is None:
         raise RuntimeError("FA3 kernel is unavailable")
     b, s_x, _ = x.shape
-    y: Optional[torch.Tensor] = x
     q_per_kv = self.num_heads // self.num_kv_heads
 
     q = self.q_proj(x).view(b, s_x, self.num_kv_heads * q_per_kv, self.head_dim)
@@ -71,27 +69,20 @@ def flash_attn_llama_forward(self, x, *, mask=None, input_pos=None, **kwargs):
     if getattr(self, "q_norm", None) is not None:
         q = self.q_norm(q)
 
+    k = self.k_proj(x).view(b, s_x, self.num_kv_heads, self.head_dim)
+    v = self.v_proj(x).view(b, s_x, self.num_kv_heads, self.head_dim)
+    if getattr(self, "pos_embeddings", None) is not None:
+        try:
+            k = self.pos_embeddings(k, input_pos=input_pos)
+        except TypeError:
+            k = self.pos_embeddings(k, input_pos)
+    k = k.transpose(1, 2)
+    v = v.transpose(1, 2)
+    if getattr(self, "k_norm", None) is not None:
+        k = self.k_norm(k)
     cache_enabled = getattr(self, "cache_enabled", getattr(self, "kv_cache", None) is not None)
-    if y is None:
-        if self.kv_cache is None or not cache_enabled:
-            raise ValueError("Must provide y input or enable kv_cache for streaming decoding")
-        k = self.kv_cache.k_cache
-        v = self.kv_cache.v_cache
-    else:
-        s_y = y.shape[1]
-        k = self.k_proj(y).view(b, s_y, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(y).view(b, s_y, self.num_kv_heads, self.head_dim)
-        if getattr(self, "pos_embeddings", None) is not None:
-            try:
-                k = self.pos_embeddings(k, input_pos=input_pos)
-            except TypeError:
-                k = self.pos_embeddings(k, input_pos)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-        if getattr(self, "k_norm", None) is not None:
-            k = self.k_norm(k)
-        if self.kv_cache is not None and cache_enabled:
-            k, v = self.kv_cache.update(k, v)
+    if self.kv_cache is not None and cache_enabled:
+        k, v = self.kv_cache.update(k, v)
 
     if self.num_heads != self.num_kv_heads:
         expand_shape = (b, self.num_kv_heads, q_per_kv, -1, self.head_dim)

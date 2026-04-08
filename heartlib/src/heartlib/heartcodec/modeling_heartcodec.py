@@ -5,25 +5,35 @@ from .configuration_heartcodec import HeartCodecConfig
 from transformers.modeling_utils import PreTrainedModel
 import math
 import numpy as np
-import weakref
-
 from ..heartmula.acceleration import compile_module_with_aoti, enable_cuda_runtime_optimizations
 
 
 class ScalarDecodeWrapper(torch.nn.Module):
-    def __init__(self, parent: "HeartCodec"):
-        super().__init__()
-        object.__setattr__(self, "_parent_ref", weakref.ref(parent))
+    """Thin wrapper so that scalar_model.decode can be independently AoTI-compiled.
 
-    @property
-    def parent(self) -> "HeartCodec":
-        parent = self._parent_ref()
-        if parent is None:
-            raise RuntimeError("HeartCodec parent has been garbage collected")
-        return parent
+    scalar_model is registered as a real submodule so that torch.export can
+    trace through it and spaces.aoti_apply can clean up its parameters.
+    """
+
+    def __init__(self, scalar_model: "ScalarModel"):
+        super().__init__()
+        self.scalar_model = scalar_model
 
     def forward(self, latents: torch.Tensor):
-        return self.parent.scalar_model.decode(latents)
+        return self.scalar_model.decode(latents)
+
+
+class _ExportSafeVQ:
+    """Drop-in replacement for ``round_func9`` that avoids
+    ``torch.autograd.Function.apply`` — which ``torch.export`` cannot trace.
+
+    The original ``round_func9.forward`` is simply ``torch.round(9*x)/9``.
+    This object exposes the same ``.apply(x)`` interface with plain torch ops.
+    """
+
+    @staticmethod
+    def apply(x: torch.Tensor) -> torch.Tensor:
+        return torch.round(9.0 * x) / 9.0
 
 
 class HeartCodec(PreTrainedModel):
@@ -76,7 +86,7 @@ class HeartCodec(PreTrainedModel):
         self._runtime_aoti_failed = False
         self._runtime_aoti_estimator_enabled = False
         self._runtime_aoti_scalar_enabled = False
-        object.__setattr__(self, "_scalar_decode_wrapper", ScalarDecodeWrapper(self))
+        self._scalar_decode_wrapper = ScalarDecodeWrapper(self.scalar_model)
 
     def configure_runtime_acceleration(
         self,
@@ -174,6 +184,10 @@ class HeartCodec(PreTrainedModel):
             device=device,
             dtype=dtype,
         )
+        # Replace vq (torch.autograd.Function) with export-safe equivalent
+        # before tracing, then restore afterwards for eager fallback safety.
+        original_vq = self.scalar_model.vq
+        self.scalar_model.vq = _ExportSafeVQ()
         try:
             compile_module_with_aoti(
                 self._scalar_decode_wrapper,
@@ -187,6 +201,7 @@ class HeartCodec(PreTrainedModel):
             compiled_count += 1
             print("HeartCodec runtime acceleration: scalar decode AoTI enabled.")
         except Exception as exc:
+            self.scalar_model.vq = original_vq
             self._runtime_aoti_scalar_enabled = False
             print(f"HeartCodec runtime acceleration: scalar decode AoTI disabled: {exc}")
 

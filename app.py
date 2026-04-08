@@ -59,6 +59,7 @@ MODEL_CONFIG = ModelConfig(
 )
 
 GPU_DURATION_SECONDS = int(os.getenv("HEARTMULA_GPU_DURATION_SECONDS", "300"))
+COMPILE_DURATION_SECONDS = int(os.getenv("HEARTMULA_COMPILE_DURATION_SECONDS", "1500"))
 MAX_DURATION_SECONDS = int(os.getenv("HEARTMULA_MAX_DURATION_SECONDS", "180"))
 DEFAULT_DURATION_SECONDS = min(
     int(os.getenv("HEARTMULA_DEFAULT_DURATION_SECONDS", "60")),
@@ -74,6 +75,7 @@ KEEP_CODEC_LOADED = os.getenv("HEARTMULA_KEEP_CODEC_LOADED", "0") != "0"
 MODEL_LOCK = threading.Lock()
 PIPELINE_LOCK = threading.Lock()
 PIPELINE_CACHE: Dict[Tuple[str, str], HeartMuLaGenPipeline] = {}
+_RUNTIME_PREPARED = False
 
 
 def _default_cache_root() -> Path:
@@ -162,6 +164,7 @@ def _runtime_key() -> Tuple[str, str]:
 
 
 def get_pipeline(model_dir: Path) -> HeartMuLaGenPipeline:
+    """Create pipeline and store acceleration config. Does NOT trigger compilation."""
     runtime = "cuda" if torch.cuda.is_available() else "cpu"
     cache_key = (runtime, str(model_dir))
 
@@ -200,9 +203,21 @@ def get_pipeline(model_dir: Path) -> HeartMuLaGenPipeline:
             max_batch_size=AOTI_MAX_BATCH,
             max_compile_seq_len=AOTI_MAX_SEQ_LEN,
         )
-        pipeline.prepare_runtime()
         PIPELINE_CACHE[cache_key] = pipeline
         return pipeline
+
+
+@spaces.GPU(duration=COMPILE_DURATION_SECONDS)
+def _compile_runtime(model_dir: str):
+    """AoTI compilation + FA3 injection on a real GPU.
+
+    Uses a separate, long time budget (default 1500 s) so that first-time
+    compilation does not compete with inference for GPU seconds.  On
+    subsequent calls the ``spaces.aoti_compile`` filesystem cache makes
+    this effectively a no-op.
+    """
+    pipeline = get_pipeline(Path(model_dir))
+    pipeline.prepare_runtime()
 
 
 @spaces.GPU(duration=GPU_DURATION_SECONDS)
@@ -216,15 +231,13 @@ def _run_generation(
     cfg_scale: float,
     progress=gr.Progress(track_tqdm=True),
 ):
-    progress(0.02, desc="Preparing runtime")
-
     pipeline = get_pipeline(Path(model_dir))
     max_audio_length_ms = max_duration_seconds * 1000
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as fp:
         output_path = fp.name
 
-    progress(0.08, desc="Generating audio")
+    progress(0.05, desc="Generating audio")
     with torch.no_grad():
         pipeline(
             {
@@ -256,6 +269,13 @@ def generate_music(
         raise gr.Error("Please enter at least one style tag.")
 
     model_dir = ensure_model_artifacts(progress)
+
+    global _RUNTIME_PREPARED
+    if not _RUNTIME_PREPARED:
+        progress(0.02, desc="Compiling runtime (first request, please wait)")
+        _compile_runtime(str(model_dir))
+        _RUNTIME_PREPARED = True
+
     return _run_generation(
         str(model_dir),
         lyrics,

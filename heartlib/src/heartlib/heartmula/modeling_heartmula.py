@@ -7,9 +7,8 @@ import torch.nn as nn
 import torchtune
 from torchtune.models import llama3_2
 from typing import Tuple
-import weakref
 
-from .acceleration import compile_module_with_aoti, enable_cuda_runtime_optimizations
+from .acceleration import enable_cuda_runtime_optimizations
 from .flash_attn_injector import get_flashattention_status, inject_flashattention
 
 
@@ -197,62 +196,6 @@ def replace_kv_cache(module: nn.Module, device: torch.device = None, shared_pos:
             replace_kv_cache(child, device=device, shared_pos=shared_pos)
 
 
-class BackboneDecodeWrapper(nn.Module):
-    def __init__(self, parent: "HeartMuLa"):
-        super().__init__()
-        object.__setattr__(self, "_parent_ref", weakref.ref(parent))
-
-    @property
-    def parent(self) -> "HeartMuLa":
-        parent = self._parent_ref()
-        if parent is None:
-            raise RuntimeError("HeartMuLa parent has been garbage collected")
-        return parent
-
-    def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
-        return self.parent.backbone(hidden_states, input_pos=input_pos, mask=mask)
-
-
-class DecoderPrefixWrapper(nn.Module):
-    def __init__(self, parent: "HeartMuLa"):
-        super().__init__()
-        object.__setattr__(self, "_parent_ref", weakref.ref(parent))
-
-    @property
-    def parent(self) -> "HeartMuLa":
-        parent = self._parent_ref()
-        if parent is None:
-            raise RuntimeError("HeartMuLa parent has been garbage collected")
-        return parent
-
-    def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
-        return self.parent.decoder(
-            self.parent.projection(hidden_states),
-            input_pos=input_pos,
-            mask=mask,
-        )
-
-
-class DecoderStepWrapper(nn.Module):
-    def __init__(self, parent: "HeartMuLa"):
-        super().__init__()
-        object.__setattr__(self, "_parent_ref", weakref.ref(parent))
-
-    @property
-    def parent(self) -> "HeartMuLa":
-        parent = self._parent_ref()
-        if parent is None:
-            raise RuntimeError("HeartMuLa parent has been garbage collected")
-        return parent
-
-    def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
-        return self.parent.decoder(
-            self.parent.projection(hidden_states),
-            input_pos=input_pos,
-            mask=mask,
-        )
-
-
 class HeartMuLa(PreTrainedModel):
     config_class = HeartMuLaConfig
 
@@ -302,9 +245,6 @@ class HeartMuLa(PreTrainedModel):
         self._runtime_flash_attn_enabled = False
         self._runtime_aoti_enabled = False
         self._runtime_aoti_failed = False
-        self._decode_backbone_wrapper = BackboneDecodeWrapper(self)
-        self._decoder_prefix_wrapper = DecoderPrefixWrapper(self)
-        self._decoder_step_wrapper = DecoderStepWrapper(self)
         self.post_init()
 
     def set_backbone_input_pos(self, input_pos: torch.Tensor):
@@ -416,89 +356,6 @@ class HeartMuLa(PreTrainedModel):
         )
         self._runtime_aoti_failed = True
 
-    def _compile_decode_wrappers_with_aoti(
-        self,
-        *,
-        max_batch_size: int,
-    ) -> None:
-        if self._runtime_aoti_enabled:
-            return
-
-        device = next(self.parameters()).device
-        dtype = next(self.parameters()).dtype
-        hidden_dim = self.text_embeddings.embedding_dim
-        batch_dim = torch.export.Dim("batch", min=1, max=max_batch_size)
-
-        backbone_hidden = torch.zeros(
-            max_batch_size,
-            1,
-            hidden_dim,
-            device=device,
-            dtype=dtype,
-        )
-        backbone_input_pos = torch.zeros(
-            max_batch_size,
-            1,
-            device=device,
-            dtype=torch.long,
-        )
-        backbone_mask = _index_causal_mask(self.backbone_causal_mask, backbone_input_pos)
-        self.set_backbone_input_pos(backbone_input_pos)
-        compile_module_with_aoti(
-            self._decode_backbone_wrapper,
-            sample_args=(backbone_hidden, backbone_input_pos, backbone_mask),
-            dynamic_shapes={
-                "hidden_states": {0: batch_dim},
-                "input_pos": {0: batch_dim},
-                "mask": {0: batch_dim},
-            },
-        )
-
-        prefix_hidden = torch.zeros(
-            max_batch_size,
-            2,
-            hidden_dim,
-            device=device,
-            dtype=dtype,
-        )
-        prefix_input_pos = torch.arange(0, 2, device=device, dtype=torch.long).unsqueeze(0).repeat(max_batch_size, 1)
-        prefix_mask = _index_causal_mask(self.decoder_causal_mask, prefix_input_pos)
-        self.set_decoder_input_pos(prefix_input_pos)
-        compile_module_with_aoti(
-            self._decoder_prefix_wrapper,
-            sample_args=(prefix_hidden, prefix_input_pos, prefix_mask),
-            dynamic_shapes={
-                "hidden_states": {0: batch_dim},
-                "input_pos": {0: batch_dim},
-                "mask": {0: batch_dim},
-            },
-        )
-
-        step_hidden = torch.zeros(
-            max_batch_size,
-            1,
-            hidden_dim,
-            device=device,
-            dtype=dtype,
-        )
-        step_input_pos = torch.zeros(
-            max_batch_size,
-            1,
-            device=device,
-            dtype=torch.long,
-        )
-        step_mask = _index_causal_mask(self.decoder_causal_mask, step_input_pos)
-        self.set_decoder_input_pos(step_input_pos)
-        compile_module_with_aoti(
-            self._decoder_step_wrapper,
-            sample_args=(step_hidden, step_input_pos, step_mask),
-            dynamic_shapes={
-                "hidden_states": {0: batch_dim},
-                "input_pos": {0: batch_dim},
-                "mask": {0: batch_dim},
-            },
-        )
-
     def generate_frame(
         self,
         tokens: torch.Tensor,
@@ -540,16 +397,8 @@ class HeartMuLa(PreTrainedModel):
                 )
             batch_indices = torch.arange(h.shape[0], device=h.device)
             h[batch_indices, starts] = continuous_segments
-        if (
-            self._runtime_aoti_enabled
-            and continuous_segments is None
-            and input_pos.shape[1] == 1
-        ):
-            self.set_backbone_input_pos(input_pos)
-            h = self._decode_backbone_wrapper(h, input_pos, curr_backbone_mask)
-        else:
-            self.set_backbone_input_pos(input_pos)
-            h = self.backbone(h, input_pos=input_pos, mask=curr_backbone_mask)
+        self.set_backbone_input_pos(input_pos)
+        h = self.backbone(h, input_pos=input_pos, mask=curr_backbone_mask)
         last_h = h[:, -1, :]  # the last frame
         c0_logits = self.codebook0_head(last_h)  # only predict the audio part
 
@@ -577,14 +426,10 @@ class HeartMuLa(PreTrainedModel):
         )
         curr_h = curr_h.to(embeds.dtype)
         curr_decoder_mask = _index_causal_mask(self.decoder_causal_mask, curr_pos)
-        if self._runtime_aoti_enabled:
-            self.set_decoder_input_pos(curr_pos)
-            decoder_h = self._decoder_prefix_wrapper(curr_h, curr_pos, curr_decoder_mask)
-        else:
-            self.set_decoder_input_pos(curr_pos)
-            decoder_h = self.decoder(
-                self.projection(curr_h), input_pos=curr_pos, mask=curr_decoder_mask
-            )
+        self.set_decoder_input_pos(curr_pos)
+        decoder_h = self.decoder(
+            self.projection(curr_h), input_pos=curr_pos, mask=curr_decoder_mask
+        )
         for i in range(1, self.config.audio_num_codebooks):
             ci_logits = torch.mm(decoder_h[:, -1, :], self.audio_head[i - 1])
             if cfg_scale > 1.0 and b > 1 and (b % 2 == 0):
@@ -603,14 +448,10 @@ class HeartMuLa(PreTrainedModel):
             curr_pos = curr_pos[:, -1:] + 1
             if i < self.config.audio_num_codebooks - 1:
                 curr_decoder_mask = _index_causal_mask(self.decoder_causal_mask, curr_pos)
-                if self._runtime_aoti_enabled:
-                    self.set_decoder_input_pos(curr_pos)
-                    decoder_h = self._decoder_step_wrapper(curr_h, curr_pos, curr_decoder_mask)
-                else:
-                    self.set_decoder_input_pos(curr_pos)
-                    decoder_h = self.decoder(
-                        self.projection(curr_h), input_pos=curr_pos, mask=curr_decoder_mask
-                    )
+                self.set_decoder_input_pos(curr_pos)
+                decoder_h = self.decoder(
+                    self.projection(curr_h), input_pos=curr_pos, mask=curr_decoder_mask
+                )
 
         return curr_sample
 
