@@ -216,12 +216,24 @@ class HeartMuLaGenPipeline:
 
     def prepare_runtime(self):
         if self.mula_device.type != "cuda":
+            print("HeartMuLa pipeline runtime: CUDA unavailable, skipping runtime acceleration.")
             return
 
         enable_cuda_runtime_optimizations()
         model = self.mula
+        print(
+            "HeartMuLa pipeline runtime: preparing runtime "
+            f"(flash_attn={self._runtime_acceleration_config.get('enable_flash_attn')}, "
+            f"aoti={self._runtime_acceleration_config.get('enable_aoti')})."
+        )
         if self._runtime_acceleration_config:
             model.configure_runtime_acceleration(**self._runtime_acceleration_config)
+        print(
+            "HeartMuLa pipeline runtime: ready "
+            f"(flash_attn={getattr(model, '_runtime_flash_attn_enabled', False)}, "
+            f"aoti={getattr(model, '_runtime_aoti_enabled', False)}, "
+            f"aoti_failed={getattr(model, '_runtime_aoti_failed', False)})."
+        )
 
     def _sanitize_parameters(self, **kwargs):
         preprocess_kwargs = {"cfg_scale": kwargs.get("cfg_scale", 1.5)}

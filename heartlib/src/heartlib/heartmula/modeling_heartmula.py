@@ -210,7 +210,6 @@ class BackboneDecodeWrapper(nn.Module):
         return parent
 
     def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
-        self.parent.set_backbone_input_pos(input_pos)
         return self.parent.backbone(hidden_states, input_pos=input_pos, mask=mask)
 
 
@@ -227,7 +226,6 @@ class DecoderPrefixWrapper(nn.Module):
         return parent
 
     def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
-        self.parent.set_decoder_input_pos(input_pos)
         return self.parent.decoder(
             self.parent.projection(hidden_states),
             input_pos=input_pos,
@@ -248,7 +246,6 @@ class DecoderStepWrapper(nn.Module):
         return parent
 
     def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
-        self.parent.set_decoder_input_pos(input_pos)
         return self.parent.decoder(
             self.parent.projection(hidden_states),
             input_pos=input_pos,
@@ -387,16 +384,32 @@ class HeartMuLa(PreTrainedModel):
                 injected = inject_flashattention(self.backbone)
                 injected = inject_flashattention(self.decoder) or injected
                 self._runtime_flash_attn_enabled = injected
+                if injected:
+                    print("HeartMuLa runtime acceleration: flash-attn enabled.")
+                else:
+                    print("HeartMuLa runtime acceleration: flash-attn unavailable or no layers were patched.")
             except Exception:
                 self._runtime_flash_attn_enabled = False
+                print("HeartMuLa runtime acceleration: flash-attn injection failed.")
+        elif enable_flash_attn and self._runtime_flash_attn_enabled:
+            print("HeartMuLa runtime acceleration: flash-attn already enabled.")
+        elif not enable_flash_attn:
+            print("HeartMuLa runtime acceleration: flash-attn disabled by configuration.")
 
         if not enable_aoti or self._runtime_aoti_enabled or self._runtime_aoti_failed:
+            if not enable_aoti:
+                print("HeartMuLa runtime acceleration: AoTI disabled by configuration.")
+            elif self._runtime_aoti_enabled:
+                print("HeartMuLa runtime acceleration: AoTI already enabled.")
+            elif self._runtime_aoti_failed:
+                print("HeartMuLa runtime acceleration: AoTI previously failed; using eager fallback.")
             return
 
         try:
             self.setup_caches(max_batch_size)
             self._compile_decode_wrappers_with_aoti(max_batch_size=max_batch_size)
             self._runtime_aoti_enabled = True
+            print("HeartMuLa runtime acceleration: decode AoTI enabled.")
             self.reset_caches()
         except Exception as exc:
             print(f"Decode AoTI compile disabled: {exc}")
@@ -429,6 +442,7 @@ class HeartMuLa(PreTrainedModel):
             dtype=torch.long,
         )
         backbone_mask = _index_causal_mask(self.backbone_causal_mask, backbone_input_pos)
+        self.set_backbone_input_pos(backbone_input_pos)
         compile_module_with_aoti(
             self._decode_backbone_wrapper,
             sample_args=(backbone_hidden, backbone_input_pos, backbone_mask),
@@ -448,6 +462,7 @@ class HeartMuLa(PreTrainedModel):
         )
         prefix_input_pos = torch.arange(0, 2, device=device, dtype=torch.long).unsqueeze(0).repeat(max_batch_size, 1)
         prefix_mask = _index_causal_mask(self.decoder_causal_mask, prefix_input_pos)
+        self.set_decoder_input_pos(prefix_input_pos)
         compile_module_with_aoti(
             self._decoder_prefix_wrapper,
             sample_args=(prefix_hidden, prefix_input_pos, prefix_mask),
@@ -472,6 +487,7 @@ class HeartMuLa(PreTrainedModel):
             dtype=torch.long,
         )
         step_mask = _index_causal_mask(self.decoder_causal_mask, step_input_pos)
+        self.set_decoder_input_pos(step_input_pos)
         compile_module_with_aoti(
             self._decoder_step_wrapper,
             sample_args=(step_hidden, step_input_pos, step_mask),
@@ -528,6 +544,7 @@ class HeartMuLa(PreTrainedModel):
             and continuous_segments is None
             and input_pos.shape[1] == 1
         ):
+            self.set_backbone_input_pos(input_pos)
             h = self._decode_backbone_wrapper(h, input_pos, curr_backbone_mask)
         else:
             self.set_backbone_input_pos(input_pos)
@@ -560,6 +577,7 @@ class HeartMuLa(PreTrainedModel):
         curr_h = curr_h.to(embeds.dtype)
         curr_decoder_mask = _index_causal_mask(self.decoder_causal_mask, curr_pos)
         if self._runtime_aoti_enabled:
+            self.set_decoder_input_pos(curr_pos)
             decoder_h = self._decoder_prefix_wrapper(curr_h, curr_pos, curr_decoder_mask)
         else:
             self.set_decoder_input_pos(curr_pos)
@@ -585,6 +603,7 @@ class HeartMuLa(PreTrainedModel):
             if i < self.config.audio_num_codebooks - 1:
                 curr_decoder_mask = _index_causal_mask(self.decoder_causal_mask, curr_pos)
                 if self._runtime_aoti_enabled:
+                    self.set_decoder_input_pos(curr_pos)
                     decoder_h = self._decoder_step_wrapper(curr_h, curr_pos, curr_decoder_mask)
                 else:
                     self.set_decoder_input_pos(curr_pos)
