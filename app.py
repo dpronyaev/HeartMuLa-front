@@ -59,7 +59,7 @@ MODEL_CONFIG = ModelConfig(
 )
 
 GPU_DURATION_SECONDS = int(os.getenv("HEARTMULA_GPU_DURATION_SECONDS", "300"))
-MAX_DURATION_SECONDS = int(os.getenv("HEARTMULA_MAX_DURATION_SECONDS", "120"))
+MAX_DURATION_SECONDS = int(os.getenv("HEARTMULA_MAX_DURATION_SECONDS", "180"))
 DEFAULT_DURATION_SECONDS = min(
     int(os.getenv("HEARTMULA_DEFAULT_DURATION_SECONDS", "60")),
     MAX_DURATION_SECONDS,
@@ -280,7 +280,7 @@ Every road comes back to you""",
 
 DEFAULT_TAGS = _read_text(
     APP_ROOT / "heartlib" / "assets" / "tags.txt",
-    "piano,happy,uplifting,pop",
+    "female,indie pop,piano,emotional,night,silky,memories",
 )
 
 
@@ -290,11 +290,6 @@ with gr.Blocks(title="HeartMuLa ZeroGPU Demo") as demo:
         # HeartMuLa ZeroGPU Demo
 
         Generate music from lyrics and style tags with **HeartMuLa** on Hugging Face Spaces.
-
-        The app is organized for future iteration:
-        - model download is isolated from inference
-        - pipeline initialization is runtime-aware
-        - GPU work is wrapped in `@spaces.GPU(...)`
 
         First use may take longer because model files need to be cached.
         """
@@ -311,7 +306,7 @@ with gr.Blocks(title="HeartMuLa ZeroGPU Demo") as demo:
             tags_input = gr.Textbox(
                 label="Tags",
                 value=DEFAULT_TAGS,
-                placeholder="piano,happy,uplifting,pop",
+                placeholder="female,indie pop,piano,emotional,night,silky,memories",
                 info="Comma-separated tags without spaces for best compatibility.",
             )
             with gr.Accordion("Generation Settings", open=False):
@@ -348,17 +343,6 @@ with gr.Blocks(title="HeartMuLa ZeroGPU Demo") as demo:
 
         with gr.Column(scale=1):
             audio_output = gr.Audio(label="Generated Audio", type="filepath")
-            gr.Markdown(
-                f"""
-                ### Runtime Notes
-
-                - Default model repo: `{MODEL_CONFIG.mula_repo}`
-                - Codec repo: `{MODEL_CONFIG.codec_repo}`
-                - Generator repo: `{MODEL_CONFIG.generator_repo}`
-                - GPU reservation: `{GPU_DURATION_SECONDS}` seconds
-                - Max output length in this app: `{MAX_DURATION_SECONDS}` seconds
-                """
-            )
 
     generate_button.click(
         fn=generate_music,
