@@ -5,6 +5,25 @@ from .configuration_heartcodec import HeartCodecConfig
 from transformers.modeling_utils import PreTrainedModel
 import math
 import numpy as np
+import weakref
+
+from ..heartmula.acceleration import compile_module_with_aoti, enable_cuda_runtime_optimizations
+
+
+class ScalarDecodeWrapper(torch.nn.Module):
+    def __init__(self, parent: "HeartCodec"):
+        super().__init__()
+        object.__setattr__(self, "_parent_ref", weakref.ref(parent))
+
+    @property
+    def parent(self) -> "HeartCodec":
+        parent = self._parent_ref()
+        if parent is None:
+            raise RuntimeError("HeartCodec parent has been garbage collected")
+        return parent
+
+    def forward(self, latents: torch.Tensor):
+        return self.parent.scalar_model.decode(latents)
 
 
 class HeartCodec(PreTrainedModel):
@@ -53,6 +72,125 @@ class HeartCodec(PreTrainedModel):
         self.post_init()
 
         self.sample_rate = config.sample_rate
+        self._runtime_aoti_enabled = False
+        self._runtime_aoti_failed = False
+        self._runtime_aoti_estimator_enabled = False
+        self._runtime_aoti_scalar_enabled = False
+        object.__setattr__(self, "_scalar_decode_wrapper", ScalarDecodeWrapper(self))
+
+    def configure_runtime_acceleration(
+        self,
+        *,
+        enable_flash_attn: bool = True,
+        enable_aoti: bool = True,
+        max_batch_size: int = 2,
+        max_compile_seq_len: int | None = None,
+    ) -> None:
+        del enable_flash_attn
+        if not torch.cuda.is_available():
+            return
+
+        enable_cuda_runtime_optimizations()
+
+        if not enable_aoti or self._runtime_aoti_enabled or self._runtime_aoti_failed:
+            if not enable_aoti:
+                print("HeartCodec runtime acceleration: AoTI disabled by configuration.")
+            elif self._runtime_aoti_enabled:
+                print("HeartCodec runtime acceleration: AoTI already enabled.")
+            elif self._runtime_aoti_failed:
+                print("HeartCodec runtime acceleration: AoTI previously failed; using eager fallback.")
+            return
+
+        try:
+            compiled_count = self._compile_runtime_modules_with_aoti(
+                max_batch_size=max_batch_size,
+                max_compile_seq_len=max_compile_seq_len,
+            )
+            self._runtime_aoti_enabled = compiled_count > 0
+            self._runtime_aoti_failed = compiled_count == 0
+            print(
+                "HeartCodec runtime acceleration: AoTI status "
+                f"(compiled={compiled_count}, estimator={self._runtime_aoti_estimator_enabled}, "
+                f"scalar_decode={self._runtime_aoti_scalar_enabled})."
+            )
+        except Exception as exc:
+            print(f"HeartCodec AoTI compile disabled: {exc}")
+            self._runtime_aoti_failed = True
+
+    def _compile_runtime_modules_with_aoti(
+        self,
+        *,
+        max_batch_size: int,
+        max_compile_seq_len: int | None,
+    ) -> int:
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+        sample_seq_len = 744
+        max_seq_len = max(sample_seq_len, max_compile_seq_len or sample_seq_len)
+        batch_dim = torch.export.Dim("codec_batch", min=1, max=max_batch_size)
+        seq_dim = torch.export.Dim("codec_seq", min=256, max=max_seq_len)
+        audio_batch_dim = torch.export.Dim(
+            "codec_audio_batch", min=1, max=max_batch_size * 2
+        )
+        audio_seq_dim = torch.export.Dim("codec_audio_seq", min=256, max=max_seq_len)
+
+        estimator_hidden = torch.zeros(
+            max_batch_size,
+            sample_seq_len,
+            self.flow_matching.estimator.in_channels,
+            device=device,
+            dtype=dtype,
+        )
+        estimator_timestep = torch.zeros(
+            max_batch_size,
+            device=device,
+            dtype=dtype,
+        )
+        compiled_count = 0
+        try:
+            compile_module_with_aoti(
+                self.flow_matching.estimator,
+                sample_args=(),
+                sample_kwargs={
+                    "hidden_states": estimator_hidden,
+                    "timestep": estimator_timestep,
+                },
+                dynamic_shapes={
+                    "hidden_states": {0: batch_dim, 1: seq_dim},
+                    "timestep": {0: batch_dim},
+                },
+            )
+            self._runtime_aoti_estimator_enabled = True
+            compiled_count += 1
+            print("HeartCodec runtime acceleration: estimator AoTI enabled.")
+        except Exception as exc:
+            self._runtime_aoti_estimator_enabled = False
+            print(f"HeartCodec runtime acceleration: estimator AoTI disabled: {exc}")
+
+        scalar_latents = torch.zeros(
+            max_batch_size * 2,
+            self.flow_matching.latent_dim // 2,
+            sample_seq_len,
+            device=device,
+            dtype=dtype,
+        )
+        try:
+            compile_module_with_aoti(
+                self._scalar_decode_wrapper,
+                sample_args=(),
+                sample_kwargs={"latents": scalar_latents},
+                dynamic_shapes={
+                    "latents": {0: audio_batch_dim, 2: audio_seq_dim},
+                },
+            )
+            self._runtime_aoti_scalar_enabled = True
+            compiled_count += 1
+            print("HeartCodec runtime acceleration: scalar decode AoTI enabled.")
+        except Exception as exc:
+            self._runtime_aoti_scalar_enabled = False
+            print(f"HeartCodec runtime acceleration: scalar decode AoTI disabled: {exc}")
+
+        return compiled_count
 
     @torch.inference_mode()
     def detokenize(
@@ -159,7 +297,7 @@ class HeartCodec(PreTrainedModel):
                 latent.shape[0] * 2, latent.shape[2], latent.shape[3]
             )
             cur_output = (
-                self.scalar_model.decode(latent.transpose(1, 2)).squeeze(0).squeeze(1)
+                self._scalar_decode_wrapper(latent.transpose(1, 2)).squeeze(0).squeeze(1)
             )  # 1 512 256
 
             cur_output = cur_output[:, 0:min_samples].detach().cpu()  # B, T

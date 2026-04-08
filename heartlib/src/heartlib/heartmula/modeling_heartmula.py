@@ -10,7 +10,7 @@ from typing import Tuple
 import weakref
 
 from .acceleration import compile_module_with_aoti, enable_cuda_runtime_optimizations
-from .flash_attn_injector import inject_flashattention
+from .flash_attn_injector import get_flashattention_status, inject_flashattention
 
 
 def llama3_2_3B() -> torchtune.modules.transformer.TransformerDecoder:
@@ -385,16 +385,20 @@ class HeartMuLa(PreTrainedModel):
                 injected = inject_flashattention(self.decoder) or injected
                 self._runtime_flash_attn_enabled = injected
                 if injected:
-                    print("HeartMuLa runtime acceleration: flash-attn enabled.")
+                    print("HeartMuLa runtime acceleration: FA3 kernel enabled.")
                 else:
-                    print("HeartMuLa runtime acceleration: flash-attn unavailable or no layers were patched.")
-            except Exception:
+                    available, error = get_flashattention_status()
+                    if not available and error:
+                        print(f"HeartMuLa runtime acceleration: FA3 kernel unavailable: {error}")
+                    else:
+                        print("HeartMuLa runtime acceleration: FA3 kernel available but no layers were patched.")
+            except Exception as exc:
                 self._runtime_flash_attn_enabled = False
-                print("HeartMuLa runtime acceleration: flash-attn injection failed.")
+                print(f"HeartMuLa runtime acceleration: FA3 kernel patch failed: {exc}")
         elif enable_flash_attn and self._runtime_flash_attn_enabled:
-            print("HeartMuLa runtime acceleration: flash-attn already enabled.")
+            print("HeartMuLa runtime acceleration: FA3 kernel already enabled.")
         elif not enable_flash_attn:
-            print("HeartMuLa runtime acceleration: flash-attn disabled by configuration.")
+            print("HeartMuLa runtime acceleration: FA3 kernel disabled by configuration.")
 
         if not enable_aoti or self._runtime_aoti_enabled or self._runtime_aoti_failed:
             if not enable_aoti:
@@ -405,15 +409,12 @@ class HeartMuLa(PreTrainedModel):
                 print("HeartMuLa runtime acceleration: AoTI previously failed; using eager fallback.")
             return
 
-        try:
-            self.setup_caches(max_batch_size)
-            self._compile_decode_wrappers_with_aoti(max_batch_size=max_batch_size)
-            self._runtime_aoti_enabled = True
-            print("HeartMuLa runtime acceleration: decode AoTI enabled.")
-            self.reset_caches()
-        except Exception as exc:
-            print(f"Decode AoTI compile disabled: {exc}")
-            self._runtime_aoti_failed = True
+        del max_batch_size, max_compile_seq_len
+        print(
+            "HeartMuLa runtime acceleration: AoTI skipped for decode path because KV-cache mutation "
+            "is not torch.export-safe in the current architecture."
+        )
+        self._runtime_aoti_failed = True
 
     def _compile_decode_wrappers_with_aoti(
         self,

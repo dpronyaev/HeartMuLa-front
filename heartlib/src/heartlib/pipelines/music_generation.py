@@ -198,6 +198,9 @@ class HeartMuLaGenPipeline:
             )
             self._mula = None
         if self.lazy_load_codec and isinstance(self._codec, HeartCodec):
+            if getattr(self._codec, "_runtime_aoti_enabled", False):
+                print("HeartMuLa pipeline runtime: keeping HeartCodec loaded because AoTI is enabled.")
+                return
             print("You have set lazy_load for HeartCodec. Unloading HeartCodec from device.")
             print(
                 f"CUDA memory before unloading: {torch.cuda.memory_allocated(self.codec_device) / 1024**3:.2f} GB"
@@ -220,19 +223,25 @@ class HeartMuLaGenPipeline:
             return
 
         enable_cuda_runtime_optimizations()
-        model = self.mula
+        mula_model = self.mula
+        codec_model = self.codec
         print(
             "HeartMuLa pipeline runtime: preparing runtime "
             f"(flash_attn={self._runtime_acceleration_config.get('enable_flash_attn')}, "
             f"aoti={self._runtime_acceleration_config.get('enable_aoti')})."
         )
         if self._runtime_acceleration_config:
-            model.configure_runtime_acceleration(**self._runtime_acceleration_config)
+            mula_model.configure_runtime_acceleration(**self._runtime_acceleration_config)
+            codec_model.configure_runtime_acceleration(**self._runtime_acceleration_config)
         print(
             "HeartMuLa pipeline runtime: ready "
-            f"(flash_attn={getattr(model, '_runtime_flash_attn_enabled', False)}, "
-            f"aoti={getattr(model, '_runtime_aoti_enabled', False)}, "
-            f"aoti_failed={getattr(model, '_runtime_aoti_failed', False)})."
+            f"(mula.flash_attn={getattr(mula_model, '_runtime_flash_attn_enabled', False)}, "
+            f"mula.aoti={getattr(mula_model, '_runtime_aoti_enabled', False)}, "
+            f"mula.aoti_failed={getattr(mula_model, '_runtime_aoti_failed', False)}, "
+            f"codec.aoti={getattr(codec_model, '_runtime_aoti_enabled', False)}, "
+            f"codec.aoti_estimator={getattr(codec_model, '_runtime_aoti_estimator_enabled', False)}, "
+            f"codec.aoti_scalar={getattr(codec_model, '_runtime_aoti_scalar_enabled', False)}, "
+            f"codec.aoti_failed={getattr(codec_model, '_runtime_aoti_failed', False)})."
         )
 
     def _sanitize_parameters(self, **kwargs):

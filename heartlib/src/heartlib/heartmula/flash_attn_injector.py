@@ -1,64 +1,109 @@
 from __future__ import annotations
 
 import math
+import threading
+from typing import Optional
 
 import torch
 
-try:
-    from flash_attn.flash_attn_interface import flash_attn_func
+_KERNEL_INIT_LOCK = threading.Lock()
+_FLASH_ATTN_FUNC = None
+_FLASH_ATTN_AVAILABLE = None
+_FLASH_ATTN_LOAD_ERROR = None
 
-    _FLASH_ATTN_AVAILABLE = True
-except Exception:
-    _FLASH_ATTN_AVAILABLE = False
+
+def _load_flash_attn_func():
+    global _FLASH_ATTN_FUNC, _FLASH_ATTN_AVAILABLE, _FLASH_ATTN_LOAD_ERROR
+
+    if _FLASH_ATTN_AVAILABLE is not None:
+        return _FLASH_ATTN_FUNC
+
+    with _KERNEL_INIT_LOCK:
+        if _FLASH_ATTN_AVAILABLE is not None:
+            return _FLASH_ATTN_FUNC
+
+        try:
+            from kernels import get_kernel
+
+            last_error = None
+            for repo_id in (
+                "kernels-community/vllm-flash-attn3",
+                "kernels-community/flash-attn3",
+            ):
+                try:
+                    kernel_module = get_kernel(repo_id)
+                    flash_attn_func = getattr(kernel_module, "flash_attn_func", None)
+                    if flash_attn_func is None:
+                        raise AttributeError(f"{repo_id} does not expose flash_attn_func")
+                    _FLASH_ATTN_FUNC = flash_attn_func
+                    _FLASH_ATTN_AVAILABLE = True
+                    _FLASH_ATTN_LOAD_ERROR = None
+                    print(f"HeartMuLa runtime acceleration: loaded FA3 kernel from {repo_id}.")
+                    return _FLASH_ATTN_FUNC
+                except Exception as exc:
+                    last_error = exc
+
+            _FLASH_ATTN_AVAILABLE = False
+            _FLASH_ATTN_LOAD_ERROR = last_error
+        except Exception as exc:
+            _FLASH_ATTN_AVAILABLE = False
+            _FLASH_ATTN_LOAD_ERROR = exc
+
+    return _FLASH_ATTN_FUNC
 
 
 def flash_attn_llama_forward(self, x, *, mask=None, input_pos=None, **kwargs):
-    del mask, kwargs
-    batch_size, seq_len, hidden_dim = x.shape
-    x_norm = self.q_norm(x)
-    qkv = self.qkv(x_norm)
-    q, k, v = qkv.split(hidden_dim, dim=-1)
-    q = q.view(batch_size, seq_len, self.num_heads, self.head_dim)
-    k = k.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-    v = v.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-    q, k = self.rope(q, k, input_pos)
+    del kwargs
+    flash_attn_func = _load_flash_attn_func()
+    if flash_attn_func is None:
+        raise RuntimeError("FA3 kernel is unavailable")
+    b, s_x, _ = x.shape
+    y: Optional[torch.Tensor] = x
+    q_per_kv = self.num_heads // self.num_kv_heads
 
-    if getattr(self, "kv_cache", None) is not None and self.kv_cache is not None:
-        k_val = k.permute(0, 2, 1, 3)
-        v_val = v.permute(0, 2, 1, 3)
-        max_seq_len = self.kv_cache.k_cache.shape[2]
-        kv_heads = self.kv_cache.k_cache.shape[1]
+    q = self.q_proj(x).view(b, s_x, self.num_kv_heads * q_per_kv, self.head_dim)
+    if getattr(self, "pos_embeddings", None) is not None:
+        try:
+            q = self.pos_embeddings(q, input_pos=input_pos)
+        except TypeError:
+            q = self.pos_embeddings(q, input_pos)
+    q = q.transpose(1, 2)
+    if getattr(self, "q_norm", None) is not None:
+        q = self.q_norm(q)
 
-        if input_pos is not None:
-            pos = input_pos.clamp(0, max_seq_len - 1)
-            if pos.dim() == 1:
-                pos = pos.view(batch_size, -1)
-        else:
-            pos = self.kv_cache.cache_pos[:batch_size].view(batch_size, -1)
+    cache_enabled = getattr(self, "cache_enabled", getattr(self, "kv_cache", None) is not None)
+    if y is None:
+        if self.kv_cache is None or not cache_enabled:
+            raise ValueError("Must provide y input or enable kv_cache for streaming decoding")
+        k = self.kv_cache.k_cache
+        v = self.kv_cache.v_cache
+    else:
+        s_y = y.shape[1]
+        k = self.k_proj(y).view(b, s_y, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(y).view(b, s_y, self.num_kv_heads, self.head_dim)
+        if getattr(self, "pos_embeddings", None) is not None:
+            try:
+                k = self.pos_embeddings(k, input_pos=input_pos)
+            except TypeError:
+                k = self.pos_embeddings(k, input_pos)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        if getattr(self, "k_norm", None) is not None:
+            k = self.k_norm(k)
+        if self.kv_cache is not None and cache_enabled:
+            k, v = self.kv_cache.update(k, v)
 
-        pos_expanded = pos.unsqueeze(1).expand(batch_size, kv_heads, pos.shape[1])
-        k_cache_view = self.kv_cache.k_cache.view(batch_size * kv_heads, max_seq_len, self.head_dim)
-        v_cache_view = self.kv_cache.v_cache.view(batch_size * kv_heads, max_seq_len, self.head_dim)
-        k_view = k_val.reshape(batch_size * kv_heads, pos.shape[1], self.head_dim)
-        v_view = v_val.reshape(batch_size * kv_heads, pos.shape[1], self.head_dim)
-        pos_view = pos_expanded.reshape(batch_size * kv_heads, pos.shape[1])
-        index = pos_view.unsqueeze(-1).expand(-1, -1, self.head_dim)
-        k_cache_view.scatter_(1, index, k_view)
-        v_cache_view.scatter_(1, index, v_view)
-        self.kv_cache.k_cache = k_cache_view.view(batch_size, kv_heads, max_seq_len, self.head_dim)
-        self.kv_cache.v_cache = v_cache_view.view(batch_size, kv_heads, max_seq_len, self.head_dim)
-        new_pos = pos.max(dim=1).values + 1
-        self.kv_cache.cache_pos[:batch_size] = torch.maximum(self.kv_cache.cache_pos[:batch_size], new_pos)
-        k = self.kv_cache.k_cache.permute(0, 2, 1, 3)
-        v = self.kv_cache.v_cache.permute(0, 2, 1, 3)
-        current_seq_len = new_pos.max()
-        k = k[:, :current_seq_len, :, :].contiguous()
-        v = v[:, :current_seq_len, :, :].contiguous()
+    if self.num_heads != self.num_kv_heads:
+        expand_shape = (b, self.num_kv_heads, q_per_kv, -1, self.head_dim)
+        k = k.unsqueeze(2).expand(expand_shape).flatten(1, 2)
+        v = v.unsqueeze(2).expand(expand_shape).flatten(1, 2)
 
-    if self.num_kv_heads != self.num_heads:
-        repeat = self.num_heads // self.num_kv_heads
-        k = k.repeat_interleave(repeat, dim=2)
-        v = v.repeat_interleave(repeat, dim=2)
+    q = q.transpose(1, 2).contiguous()
+    k = k.transpose(1, 2).contiguous()
+    v = v.transpose(1, 2).contiguous()
+
+    if mask is not None and mask.dtype != torch.bool:
+        raise RuntimeError("FA3 kernel path only supports boolean causal masks in HeartMuLa runtime")
 
     out = flash_attn_func(
         q,
@@ -68,12 +113,14 @@ def flash_attn_llama_forward(self, x, *, mask=None, input_pos=None, **kwargs):
         dropout_p=0.0 if not self.training else self.attn_dropout,
         softmax_scale=1.0 / math.sqrt(self.head_dim),
     )
-    out = out.reshape(batch_size, seq_len, hidden_dim)
+    if isinstance(out, tuple):
+        out = out[0]
+    out = out.reshape(b, s_x, -1)
     return self.output_proj(out)
 
 
 def inject_flashattention(module) -> bool:
-    if not _FLASH_ATTN_AVAILABLE:
+    if _load_flash_attn_func() is None:
         return False
 
     changed = False
@@ -89,3 +136,10 @@ def inject_flashattention(module) -> bool:
         except Exception:
             continue
     return changed
+
+
+def get_flashattention_status() -> tuple[bool, str | None]:
+    _load_flash_attn_func()
+    if _FLASH_ATTN_AVAILABLE:
+        return True, None
+    return False, None if _FLASH_ATTN_LOAD_ERROR is None else str(_FLASH_ATTN_LOAD_ERROR)
