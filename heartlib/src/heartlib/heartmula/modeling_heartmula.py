@@ -7,6 +7,7 @@ import torch.nn as nn
 import torchtune
 from torchtune.models import llama3_2
 from typing import Tuple
+import weakref
 
 from .acceleration import compile_module_with_aoti, enable_cuda_runtime_optimizations
 from .flash_attn_injector import inject_flashattention
@@ -199,7 +200,14 @@ def replace_kv_cache(module: nn.Module, device: torch.device = None, shared_pos:
 class BackboneDecodeWrapper(nn.Module):
     def __init__(self, parent: "HeartMuLa"):
         super().__init__()
-        self.parent = parent
+        object.__setattr__(self, "_parent_ref", weakref.ref(parent))
+
+    @property
+    def parent(self) -> "HeartMuLa":
+        parent = self._parent_ref()
+        if parent is None:
+            raise RuntimeError("HeartMuLa parent has been garbage collected")
+        return parent
 
     def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
         self.parent.set_backbone_input_pos(input_pos)
@@ -209,7 +217,14 @@ class BackboneDecodeWrapper(nn.Module):
 class DecoderPrefixWrapper(nn.Module):
     def __init__(self, parent: "HeartMuLa"):
         super().__init__()
-        self.parent = parent
+        object.__setattr__(self, "_parent_ref", weakref.ref(parent))
+
+    @property
+    def parent(self) -> "HeartMuLa":
+        parent = self._parent_ref()
+        if parent is None:
+            raise RuntimeError("HeartMuLa parent has been garbage collected")
+        return parent
 
     def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
         self.parent.set_decoder_input_pos(input_pos)
@@ -223,7 +238,14 @@ class DecoderPrefixWrapper(nn.Module):
 class DecoderStepWrapper(nn.Module):
     def __init__(self, parent: "HeartMuLa"):
         super().__init__()
-        self.parent = parent
+        object.__setattr__(self, "_parent_ref", weakref.ref(parent))
+
+    @property
+    def parent(self) -> "HeartMuLa":
+        parent = self._parent_ref()
+        if parent is None:
+            raise RuntimeError("HeartMuLa parent has been garbage collected")
+        return parent
 
     def forward(self, hidden_states: torch.Tensor, input_pos: torch.Tensor, mask: torch.Tensor):
         self.parent.set_decoder_input_pos(input_pos)
