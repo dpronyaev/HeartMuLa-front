@@ -6,6 +6,14 @@ import torch
 import torch.nn as nn
 import torchtune
 from torchtune.models import llama3_2
+from typing import Tuple
+
+from .acceleration import (
+    build_dynamic_shape_spec,
+    compile_module_with_aoti,
+    enable_cuda_runtime_optimizations,
+)
+from .flash_attn_injector import inject_flashattention
 
 
 def llama3_2_3B() -> torchtune.modules.transformer.TransformerDecoder:
@@ -116,6 +124,82 @@ def sample_topk(logits: torch.Tensor, topk: int, temperature: float):
     return sample_token
 
 
+class SmartKVCache(torchtune.modules.kv_cache.KVCache):
+    def __init__(self, *args, shared_pos=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.shared_pos = shared_pos
+
+    def update(self, k_val: torch.Tensor, v_val: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        batch_size = k_val.shape[0]
+        cache_heads = self.k_cache.shape[1]
+        max_seq_len = self.k_cache.shape[2]
+
+        if k_val.dim() != 4:
+            raise ValueError("k_val must be 4D")
+
+        if k_val.size(1) == cache_heads:
+            k = k_val
+            v = v_val
+        elif k_val.size(2) == cache_heads:
+            k = k_val.permute(0, 2, 1, 3)
+            v = v_val.permute(0, 2, 1, 3)
+        else:
+            in_heads = k_val.size(1)
+            if in_heads % cache_heads != 0:
+                raise ValueError(f"KV heads mismatch: {in_heads} vs {cache_heads}")
+            group = in_heads // cache_heads
+            k = k_val.view(batch_size, cache_heads, group, k_val.size(2), k_val.size(3)).mean(dim=2)
+            v = v_val.view(batch_size, cache_heads, group, v_val.size(2), v_val.size(3)).mean(dim=2)
+
+        seq_len = k.size(2)
+        head_dim = k.size(3)
+        batch_indices = torch.arange(batch_size, device=k_val.device)
+        input_pos = self.shared_pos[:batch_size] if self.shared_pos is not None else None
+
+        if seq_len == 1:
+            if input_pos is None:
+                pos = self.cache_pos[:batch_size]
+            else:
+                pos = input_pos.view(-1) if input_pos.dim() == 2 else input_pos
+            pos = pos.clamp(0, max_seq_len - 1)
+            self.k_cache[batch_indices, :, pos, :] = k.view(batch_size, cache_heads, head_dim)
+            self.v_cache[batch_indices, :, pos, :] = v.view(batch_size, cache_heads, head_dim)
+            self.cache_pos[:batch_size] = (pos + 1).clamp(0, max_seq_len)
+            return self.k_cache, self.v_cache
+
+        pos = self.cache_pos[:batch_size].clone().clamp(0, max_seq_len - 1)
+        for idx in range(seq_len):
+            self.k_cache[batch_indices, :, pos, :] = k[:, :, idx, :]
+            self.v_cache[batch_indices, :, pos, :] = v[:, :, idx, :]
+            pos = (pos + 1).clamp(0, max_seq_len - 1)
+        self.cache_pos[:batch_size] = pos
+        return self.k_cache, self.v_cache
+
+    def reset(self):
+        self.k_cache.zero_()
+        self.v_cache.zero_()
+        self.cache_pos.zero_()
+
+
+def replace_kv_cache(module: nn.Module, device: torch.device = None, shared_pos: torch.Tensor = None):
+    for name, child in module.named_children():
+        if isinstance(child, torchtune.modules.kv_cache.KVCache):
+            new_cache = SmartKVCache(
+                batch_size=child.batch_size,
+                max_seq_len=child.k_cache.shape[2],
+                num_heads=child.k_cache.shape[1],
+                head_dim=child.k_cache.shape[3],
+                dtype=child.k_cache.dtype,
+                shared_pos=shared_pos,
+            )
+            new_cache.load_state_dict(child.state_dict())
+            target_device = device if device is not None else child.k_cache.device
+            new_cache.to(target_device)
+            setattr(module, name, new_cache)
+        else:
+            replace_kv_cache(child, device=device, shared_pos=shared_pos)
+
+
 class HeartMuLa(PreTrainedModel):
     config_class = HeartMuLaConfig
 
@@ -133,6 +217,18 @@ class HeartMuLa(PreTrainedModel):
         self.decoder, decoder_dim = _prepare_transformer(
             FLAVORS[config.decoder_flavor]()
         )
+        self.register_buffer(
+            "input_pos_bucket",
+            torch.zeros(1, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "input_pos_decoder_bucket",
+            torch.zeros(1, dtype=torch.long),
+            persistent=False,
+        )
+        replace_kv_cache(self.backbone, shared_pos=self.input_pos_bucket)
+        replace_kv_cache(self.decoder, shared_pos=self.input_pos_decoder_bucket)
 
         self.text_embeddings = nn.Embedding(config.text_vocab_size, backbone_dim)
         self.audio_embeddings = nn.Embedding(
@@ -150,7 +246,36 @@ class HeartMuLa(PreTrainedModel):
             )
         )
         self.muq_linear = nn.Linear(config.muq_dim, backbone_dim)
+        self._runtime_flash_attn_enabled = False
+        self._runtime_aoti_backbone_enabled = False
+        self._runtime_aoti_backbone_failed = False
         self.post_init()
+
+    def set_backbone_input_pos(self, input_pos: torch.Tensor):
+        if input_pos is None:
+            return
+        if self.input_pos_bucket.device != input_pos.device:
+            self.input_pos_bucket = self.input_pos_bucket.to(input_pos.device)
+        batch_size = input_pos.shape[0]
+        if self.input_pos_bucket.shape[0] < batch_size:
+            raise ValueError("input_pos_bucket too small for batch size")
+        if input_pos.dim() == 2:
+            self.input_pos_bucket[:batch_size].copy_(input_pos[:, -1])
+        else:
+            self.input_pos_bucket[:batch_size].copy_(input_pos)
+
+    def set_decoder_input_pos(self, input_pos: torch.Tensor):
+        if input_pos is None:
+            return
+        if self.input_pos_decoder_bucket.device != input_pos.device:
+            self.input_pos_decoder_bucket = self.input_pos_decoder_bucket.to(input_pos.device)
+        batch_size = input_pos.shape[0]
+        if self.input_pos_decoder_bucket.shape[0] < batch_size:
+            raise ValueError("input_pos_decoder_bucket too small for batch size")
+        if input_pos.dim() == 2:
+            self.input_pos_decoder_bucket[:batch_size].copy_(input_pos[:, -1])
+        else:
+            self.input_pos_decoder_bucket[:batch_size].copy_(input_pos)
 
     def setup_caches(self, max_batch_size: int):
         dtype = next(self.parameters()).dtype
@@ -161,13 +286,20 @@ class HeartMuLa(PreTrainedModel):
         except RuntimeError:
             pass
 
-        with device:
-            self.backbone.setup_caches(max_batch_size, dtype)
-            self.decoder.setup_caches(
-                max_batch_size,
-                dtype,
-                decoder_max_seq_len=self.config.audio_num_codebooks,
-            )
+        self.backbone.setup_caches(max_batch_size, dtype)
+        self.decoder.setup_caches(
+            max_batch_size,
+            dtype,
+            decoder_max_seq_len=self.config.audio_num_codebooks,
+        )
+        if self.input_pos_bucket.shape[0] < max_batch_size:
+            self.input_pos_bucket = torch.zeros(max_batch_size, dtype=torch.long, device=device)
+            self.register_buffer("input_pos_bucket", self.input_pos_bucket, persistent=False)
+        if self.input_pos_decoder_bucket.shape[0] < max_batch_size:
+            self.input_pos_decoder_bucket = torch.zeros(max_batch_size, dtype=torch.long, device=device)
+            self.register_buffer("input_pos_decoder_bucket", self.input_pos_decoder_bucket, persistent=False)
+        replace_kv_cache(self.backbone, device=device, shared_pos=self.input_pos_bucket)
+        replace_kv_cache(self.decoder, device=device, shared_pos=self.input_pos_decoder_bucket)
 
         self.register_buffer(
             "backbone_causal_mask",
@@ -176,6 +308,93 @@ class HeartMuLa(PreTrainedModel):
         self.register_buffer(
             "decoder_causal_mask",
             _create_causal_mask(self.config.audio_num_codebooks, device),
+        )
+
+    def configure_runtime_acceleration(
+        self,
+        *,
+        enable_flash_attn: bool = True,
+        enable_aoti: bool = True,
+        max_batch_size: int = 2,
+        max_compile_seq_len: int | None = None,
+    ) -> None:
+        if not torch.cuda.is_available():
+            return
+
+        enable_cuda_runtime_optimizations()
+
+        if enable_flash_attn and not self._runtime_flash_attn_enabled:
+            try:
+                injected = inject_flashattention(self.backbone)
+                injected = inject_flashattention(self.decoder) or injected
+                self._runtime_flash_attn_enabled = injected
+            except Exception:
+                self._runtime_flash_attn_enabled = False
+
+        if not enable_aoti or self._runtime_aoti_backbone_enabled or self._runtime_aoti_backbone_failed:
+            return
+
+        try:
+            self.setup_caches(max_batch_size)
+            self._compile_backbone_with_aoti(
+                max_batch_size=max_batch_size,
+                max_compile_seq_len=max_compile_seq_len,
+            )
+            self._runtime_aoti_backbone_enabled = True
+            self.reset_caches()
+        except Exception as exc:
+            print(f"Backbone AoTI compile disabled: {exc}")
+            self._runtime_aoti_backbone_failed = True
+
+    def _compile_backbone_with_aoti(
+        self,
+        *,
+        max_batch_size: int,
+        max_compile_seq_len: int | None,
+    ) -> None:
+        if self._runtime_aoti_backbone_enabled:
+            return
+
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+        sample_seq_len = 1
+        hidden_dim = self.text_embeddings.embedding_dim
+
+        sample_hidden = torch.zeros(
+            max_batch_size,
+            sample_seq_len,
+            hidden_dim,
+            device=device,
+            dtype=dtype,
+        )
+        sample_input_pos = torch.zeros(
+            max_batch_size,
+            sample_seq_len,
+            device=device,
+            dtype=torch.long,
+        )
+        sample_mask = _index_causal_mask(self.backbone_causal_mask, sample_input_pos)
+        self.set_backbone_input_pos(sample_input_pos)
+
+        seq_max = min(
+            max_compile_seq_len or self.backbone.max_seq_len,
+            self.backbone.max_seq_len,
+        )
+        dynamic_shapes = build_dynamic_shape_spec(
+            self.backbone,
+            batch_min=1,
+            batch_max=max_batch_size,
+            seq_min=1,
+            seq_max=seq_max,
+        )
+        compile_module_with_aoti(
+            self.backbone,
+            sample_args=(sample_hidden,),
+            sample_kwargs={
+                "input_pos": sample_input_pos,
+                "mask": sample_mask,
+            },
+            dynamic_shapes=dynamic_shapes,
         )
 
     def generate_frame(
@@ -219,6 +438,7 @@ class HeartMuLa(PreTrainedModel):
                 )
             batch_indices = torch.arange(h.shape[0], device=h.device)
             h[batch_indices, starts] = continuous_segments
+        self.set_backbone_input_pos(input_pos)
         h = self.backbone(h, input_pos=input_pos, mask=curr_backbone_mask)
         last_h = h[:, -1, :]  # the last frame
         c0_logits = self.codebook0_head(last_h)  # only predict the audio part
@@ -246,8 +466,10 @@ class HeartMuLa(PreTrainedModel):
             .repeat(curr_h.size(0), 1)
         )
         curr_h = curr_h.to(embeds.dtype)
+        self.set_decoder_input_pos(curr_pos)
         for i in range(1, self.config.audio_num_codebooks):
             curr_decoder_mask = _index_causal_mask(self.decoder_causal_mask, curr_pos)
+            self.set_decoder_input_pos(curr_pos)
             decoder_h = self.decoder(
                 self.projection(curr_h), input_pos=curr_pos, mask=curr_decoder_mask
             )

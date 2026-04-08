@@ -64,6 +64,12 @@ DEFAULT_DURATION_SECONDS = min(
     int(os.getenv("HEARTMULA_DEFAULT_DURATION_SECONDS", "60")),
     MAX_DURATION_SECONDS,
 )
+ENABLE_FLASH_ATTN = os.getenv("HEARTMULA_ENABLE_FLASH_ATTN", "1") != "0"
+ENABLE_AOTI = os.getenv("HEARTMULA_ENABLE_AOTI", "1") != "0"
+AOTI_MAX_BATCH = int(os.getenv("HEARTMULA_AOTI_MAX_BATCH", "2"))
+AOTI_MAX_SEQ_LEN = int(os.getenv("HEARTMULA_AOTI_MAX_SEQ_LEN", "4096"))
+KEEP_MULA_LOADED = os.getenv("HEARTMULA_KEEP_MULA_LOADED", "1") != "0"
+KEEP_CODEC_LOADED = os.getenv("HEARTMULA_KEEP_CODEC_LOADED", "0") != "0"
 
 MODEL_LOCK = threading.Lock()
 PIPELINE_LOCK = threading.Lock()
@@ -172,7 +178,10 @@ def get_pipeline(model_dir: Path) -> HeartMuLaGenPipeline:
                 "mula": torch.bfloat16,
                 "codec": torch.float32,
             }
-            lazy_load = True
+            lazy_load = {
+                "mula": not KEEP_MULA_LOADED,
+                "codec": not KEEP_CODEC_LOADED,
+            }
         else:
             device = torch.device("cpu")
             dtype = torch.float32
@@ -185,6 +194,13 @@ def get_pipeline(model_dir: Path) -> HeartMuLaGenPipeline:
             version=MODEL_CONFIG.version,
             lazy_load=lazy_load,
         )
+        pipeline.configure_runtime_acceleration(
+            enable_flash_attn=runtime == "cuda" and ENABLE_FLASH_ATTN,
+            enable_aoti=runtime == "cuda" and ENABLE_AOTI,
+            max_batch_size=AOTI_MAX_BATCH,
+            max_compile_seq_len=AOTI_MAX_SEQ_LEN,
+        )
+        pipeline.prepare_runtime()
         PIPELINE_CACHE[cache_key] = pipeline
         return pipeline
 

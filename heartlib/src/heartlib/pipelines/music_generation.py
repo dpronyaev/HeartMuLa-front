@@ -1,6 +1,7 @@
 from tokenizers import Tokenizer
 from ..heartmula.modeling_heartmula import HeartMuLa
 from ..heartcodec.modeling_heartcodec import HeartCodec
+from ..heartmula.acceleration import enable_cuda_runtime_optimizations
 import torch
 from typing import Dict, Any, Optional, Union
 import os
@@ -70,6 +71,26 @@ def _resolve_devices(
     return mula_device, codec_device, lazy_load
 
 
+def _resolve_lazy_components(
+    lazy_load: Union[bool, Dict[str, bool]],
+    single_device: bool,
+):
+    if isinstance(lazy_load, bool):
+        lazy_mula = lazy_load
+        lazy_codec = lazy_load
+    elif isinstance(lazy_load, dict):
+        lazy_mula = bool(lazy_load.get("mula", False))
+        lazy_codec = bool(lazy_load.get("codec", False))
+    else:
+        raise ValueError("lazy_load must be bool or Dict[str, bool]")
+
+    if not single_device and lazy_mula:
+        print("HeartMuLa and HeartCodec are on different devices. Disabling lazy load for HeartMuLa.")
+        lazy_mula = False
+
+    return lazy_mula, lazy_codec
+
+
 @dataclass
 class HeartMuLaGenConfig:
     text_bos_id: int = 128000
@@ -113,24 +134,31 @@ class HeartMuLaGenPipeline:
         self.codec_dtype = heartcodec_dtype
         self.codec_path = heartcodec_path
         self.codec_device = heartcodec_device
+        self._runtime_acceleration_config: Dict[str, Any] = {}
 
         self._mula: Optional[HeartMuLa] = None
         self._codec: Optional[HeartCodec] = None
-        if not lazy_load:
+        self.lazy_load_mula, self.lazy_load_codec = _resolve_lazy_components(
+            lazy_load,
+            heartmula_device == heartcodec_device,
+        )
+        if not self.lazy_load_mula:
             print(
-                f"You have set lazy_load = False. Loading HeartMuLa and HeartCodec onto device..."
+                "HeartMuLa will be loaded eagerly onto device."
             )
             self._mula = HeartMuLa.from_pretrained(
                 self.mula_path,
                 device_map=self.mula_device,
                 dtype=self.mula_dtype,
             )
+        if not self.lazy_load_codec:
+            print("HeartCodec will be loaded eagerly onto device.")
             self._codec = HeartCodec.from_pretrained(
                 self.codec_path,
                 device_map=self.codec_device,
                 dtype=self.codec_dtype,
             )
-        self.lazy_load = lazy_load
+        self.lazy_load = self.lazy_load_mula or self.lazy_load_codec
 
     @property
     def mula(self) -> HeartMuLa:
@@ -157,8 +185,8 @@ class HeartMuLaGenPipeline:
     def _unload(self):
         if not self.lazy_load:
             return
-        if isinstance(self._mula, HeartMuLa):
-            print(f"You have set lazy_load=True. Unloading HeartMuLa from device.")
+        if self.lazy_load_mula and isinstance(self._mula, HeartMuLa):
+            print("You have set lazy_load for HeartMuLa. Unloading HeartMuLa from device.")
             print(
                 f"CUDA memory before unloading: {torch.cuda.memory_allocated(self.mula_device) / 1024**3:.2f} GB"
             )
@@ -169,8 +197,8 @@ class HeartMuLaGenPipeline:
                 f"CUDA memory after unloading: {torch.cuda.memory_allocated(self.mula_device) / 1024**3:.2f} GB"
             )
             self._mula = None
-        if isinstance(self._codec, HeartCodec):
-            print(f"You have set lazy_load=True. Unloading HeartCodec from device.")
+        if self.lazy_load_codec and isinstance(self._codec, HeartCodec):
+            print("You have set lazy_load for HeartCodec. Unloading HeartCodec from device.")
             print(
                 f"CUDA memory before unloading: {torch.cuda.memory_allocated(self.codec_device) / 1024**3:.2f} GB"
             )
@@ -182,6 +210,18 @@ class HeartMuLaGenPipeline:
             )
             self._codec = None
         return
+
+    def configure_runtime_acceleration(self, **kwargs):
+        self._runtime_acceleration_config.update(kwargs)
+
+    def prepare_runtime(self):
+        if self.mula_device.type != "cuda":
+            return
+
+        enable_cuda_runtime_optimizations()
+        model = self.mula
+        if self._runtime_acceleration_config:
+            model.configure_runtime_acceleration(**self._runtime_acceleration_config)
 
     def _sanitize_parameters(self, **kwargs):
         preprocess_kwargs = {"cfg_scale": kwargs.get("cfg_scale", 1.5)}
