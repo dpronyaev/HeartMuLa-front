@@ -205,7 +205,7 @@ def _run_generation(
     pipeline = get_pipeline(Path(model_dir))
     max_audio_length_ms = max_duration_seconds * 1000
 
-    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as fp:
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as fp:
         output_path = fp.name
 
     progress(0.08, desc="Generating audio")
