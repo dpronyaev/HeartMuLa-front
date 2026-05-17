@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# Environment
+.env
+.env.*
+*.env
+
+# Claude Code (AI assistant local config)
+.claude/
+CLAUDE.md
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated audio / model artifacts
+*.wav
+*.mp3
+*.flac
+checkpoint/
+ckpt/

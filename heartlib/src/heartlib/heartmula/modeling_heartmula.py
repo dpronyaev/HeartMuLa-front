@@ -183,7 +183,7 @@ def replace_kv_cache(module: nn.Module, device: torch.device = None, shared_pos:
             new_cache = SmartKVCache(
                 batch_size=child.batch_size,
                 max_seq_len=child.k_cache.shape[2],
-                num_heads=child.k_cache.shape[1],
+                num_kv_heads=child.k_cache.shape[1],
                 head_dim=child.k_cache.shape[3],
                 dtype=child.k_cache.dtype,
                 shared_pos=shared_pos,
@@ -296,6 +296,12 @@ class HeartMuLa(PreTrainedModel):
             self.register_buffer("input_pos_decoder_bucket", self.input_pos_decoder_bucket, persistent=False)
         replace_kv_cache(self.backbone, device=device, shared_pos=self.input_pos_bucket)
         replace_kv_cache(self.decoder, device=device, shared_pos=self.input_pos_decoder_bucket)
+
+        for mod in self.modules():
+            if hasattr(mod, "rope_init") and callable(mod.rope_init):
+                if not getattr(mod, "is_cache_built", True):
+                    mod.rope_init()
+                    mod.to(device)
 
         self.register_buffer(
             "backbone_causal_mask",

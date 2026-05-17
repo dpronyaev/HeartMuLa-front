@@ -1,6 +1,6 @@
 from tokenizers import Tokenizer
 from ..heartmula.modeling_heartmula import HeartMuLa
-from ..heartcodec.modeling_heartcodec import HeartCodec
+from ..heartcodec.modeling_heartcodec import HeartCodec, reload_scalar_model_from_checkpoint
 from ..heartmula.acceleration import enable_cuda_runtime_optimizations
 import torch
 from typing import Dict, Any, Optional, Union
@@ -155,9 +155,11 @@ class HeartMuLaGenPipeline:
             print("HeartCodec will be loaded eagerly onto device.")
             self._codec = HeartCodec.from_pretrained(
                 self.codec_path,
-                device_map=self.codec_device,
-                dtype=self.codec_dtype,
+                ignore_mismatched_sizes=True,
+                low_cpu_mem_usage=False,
             )
+            self._codec = self._codec.to(dtype=self.codec_dtype, device=self.codec_device)
+            reload_scalar_model_from_checkpoint(self._codec.scalar_model, self.codec_path)
         self.lazy_load = self.lazy_load_mula or self.lazy_load_codec
 
     @property
@@ -177,9 +179,11 @@ class HeartMuLaGenPipeline:
             return self._codec
         self._codec = HeartCodec.from_pretrained(
             self.codec_path,
-            device_map=self.codec_device,
-            dtype=self.codec_dtype,
+            ignore_mismatched_sizes=True,
+            low_cpu_mem_usage=False,
         )
+        self._codec = self._codec.to(dtype=self.codec_dtype, device=self.codec_device)
+        reload_scalar_model_from_checkpoint(self._codec.scalar_model, self.codec_path)
         return self._codec
 
     def _unload(self):
@@ -254,6 +258,8 @@ class HeartMuLaGenPipeline:
         }
         postprocess_kwargs = {
             "save_path": kwargs.get("save_path", "output.mp3"),
+            "codec_num_steps": kwargs.get("codec_num_steps", 20),
+            "codec_guidance_scale": kwargs.get("codec_guidance_scale", 1.5),
         }
         return preprocess_kwargs, forward_kwargs, postprocess_kwargs
 
@@ -399,9 +405,15 @@ class HeartMuLaGenPipeline:
         self._unload()
         return {"frames": frames}
 
-    def postprocess(self, model_outputs: Dict[str, Any], save_path: str):
+    def postprocess(
+        self,
+        model_outputs: Dict[str, Any],
+        save_path: str,
+        codec_num_steps: int = 20,
+        codec_guidance_scale: float = 1.5,
+    ):
         frames = model_outputs["frames"].to(self.codec_device)
-        wav = self.codec.detokenize(frames)
+        wav = self.codec.detokenize(frames, num_steps=codec_num_steps, guidance_scale=codec_guidance_scale)
         self._unload()
         audio = wav.to(torch.float32).cpu()
         if audio.ndim == 2:

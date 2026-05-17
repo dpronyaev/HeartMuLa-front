@@ -1,3 +1,4 @@
+import os
 import torch
 from .models.flow_matching import FlowMatching
 from .models.sq_codec import ScalarModel
@@ -6,6 +7,288 @@ from transformers.modeling_utils import PreTrainedModel
 import math
 import numpy as np
 from ..heartmula.acceleration import compile_module_with_aoti, enable_cuda_runtime_optimizations
+
+
+def _kaiming_init(param: torch.Tensor) -> None:
+    if param.ndim >= 2:
+        torch.nn.init.kaiming_uniform_(param, a=math.sqrt(5))
+    else:
+        bound = 1.0 / max(param.numel() ** 0.5, 1)
+        torch.nn.init.uniform_(param, -bound, bound)
+
+
+def _load_checkpoint(checkpoint_path: str) -> "dict | None":
+    """Load a checkpoint from a directory, handling single-file and sharded safetensors."""
+    import glob
+    import json
+
+    # Try single-file safetensors first
+    sf_single = os.path.join(checkpoint_path, "model.safetensors")
+    if os.path.isfile(sf_single):
+        try:
+            from safetensors.torch import load_file
+            return load_file(sf_single, device="cpu")
+        except Exception as exc:
+            print(f"[weight_norm] Failed to load {sf_single}: {exc}")
+
+    # Try sharded safetensors via index
+    sf_index = os.path.join(checkpoint_path, "model.safetensors.index.json")
+    if os.path.isfile(sf_index):
+        try:
+            from safetensors.torch import load_file
+            with open(sf_index, encoding="utf-8") as f:
+                index = json.load(f)
+            shard_files = sorted(set(index["weight_map"].values()))
+            merged: dict = {}
+            for shard in shard_files:
+                merged.update(load_file(os.path.join(checkpoint_path, shard), device="cpu"))
+            return merged
+        except Exception as exc:
+            print(f"[weight_norm] Failed to load sharded safetensors: {exc}")
+
+    # Try any .safetensors file
+    for sf_path in sorted(glob.glob(os.path.join(checkpoint_path, "*.safetensors"))):
+        try:
+            from safetensors.torch import load_file
+            print(f"[weight_norm] Loading checkpoint from {sf_path}")
+            return load_file(sf_path, device="cpu")
+        except Exception as exc:
+            print(f"[weight_norm] Failed to load {sf_path}: {exc}")
+
+    # Try pytorch_model.bin (single or sharded)
+    bin_single = os.path.join(checkpoint_path, "pytorch_model.bin")
+    if os.path.isfile(bin_single):
+        try:
+            try:
+                return torch.load(bin_single, map_location="cpu", weights_only=True)
+            except TypeError:
+                return torch.load(bin_single, map_location="cpu")
+        except Exception as exc:
+            print(f"[weight_norm] Failed to load {bin_single}: {exc}")
+
+    # Try any .bin file
+    for bin_path in sorted(glob.glob(os.path.join(checkpoint_path, "*.bin"))):
+        try:
+            print(f"[weight_norm] Loading checkpoint from {bin_path}")
+            try:
+                return torch.load(bin_path, map_location="cpu", weights_only=True)
+            except TypeError:
+                return torch.load(bin_path, map_location="cpu")
+        except Exception as exc:
+            print(f"[weight_norm] Failed to load {bin_path}: {exc}")
+
+    print(f"[weight_norm] No checkpoint file found in {checkpoint_path}")
+    print(f"[weight_norm]   files: {os.listdir(checkpoint_path) if os.path.isdir(checkpoint_path) else 'dir not found'}")
+    return None
+
+
+def _find_in_ckpt(ckpt: dict, name: str, target_shape: tuple) -> "torch.Tensor | None":
+    """Try every plausible key variation in the checkpoint for a model parameter name.
+
+    Handles:
+    - new weight_norm format (parametrizations.weight.original1) ↔ old format (weight_v/weight_g)
+    - scalar_model.* prefix being present or absent in the checkpoint
+    """
+    # Build candidate key list: try name verbatim, then strip known prefixes, then remap formats
+    candidates = []
+
+    def _add(key: str) -> None:
+        candidates.append(key)
+        # Also try with/without "scalar_model." prefix
+        if key.startswith("scalar_model."):
+            candidates.append(key[len("scalar_model."):])
+        else:
+            candidates.append("scalar_model." + key)
+
+    _add(name)
+
+    # Map new → old weight_norm format
+    if "parametrizations.weight.original1" in name:
+        _add(name.replace("parametrizations.weight.original1", "weight_v"))
+    if "parametrizations.weight.original0" in name:
+        _add(name.replace("parametrizations.weight.original0", "weight_g"))
+
+    for key in candidates:
+        if key in ckpt:
+            val = ckpt[key]
+            if tuple(val.shape) == target_shape:
+                return val
+            # For weight_g (scalar magnitude), shape may be (C,1,1) vs (C,) — try squeezing
+            if "weight_g" in key or "original0" in name:
+                val_sq = val.reshape(target_shape) if val.numel() == math.prod(target_shape) else None
+                if val_sq is not None:
+                    return val_sq
+    return None
+
+
+def repair_weight_norm_zeros(model: torch.nn.Module, checkpoint_path: str | None = None) -> int:
+    """Unconditionally restore all weight_norm and PReLU params from checkpoint.
+
+    HuggingFace's from_pretrained corrupts parameters that exist under both
+    scalar_model.* and _scalar_decode_wrapper.scalar_model.* paths because the
+    MISSING _scalar_decode_wrapper.* keys may reinitialize the shared tensors
+    after the correct values are loaded via scalar_model.*. The corruption is
+    non-deterministic (random Kaiming init, oversized values, or zeros) and not
+    reliably detectable by checking for NaN/zero alone.
+
+    Strategy: ALWAYS restore from checkpoint. Fall back to heuristics only when
+    the checkpoint has no entry for a given parameter.
+
+    Returns total number of parameters restored.
+    """
+    # Collect all weight_norm param pairs: {base_path: {"0": (name, param), "1": ...}}
+    wn_params: dict[str, dict[str, tuple]] = {}
+    for name, param in model.named_parameters():
+        if "parametrizations.weight.original" in name:
+            base = name.rsplit(".original", 1)[0]
+            idx = name.rsplit(".original", 1)[1]
+            wn_params.setdefault(base, {})[idx] = (name, param)
+
+    _G_MAX_SANE = 1e4  # per-channel magnitude sanity bound for original0
+
+    # Load checkpoint once
+    ckpt: dict | None = None
+    if checkpoint_path is not None:
+        ckpt = _load_checkpoint(checkpoint_path)
+
+    if ckpt is not None:
+        wn_ckpt_keys = [k for k in ckpt.keys() if any(s in k for s in ("original0", "original1", "weight_g", "weight_v", "parametrizations"))]
+        print(f"[weight_norm] checkpoint: {len(ckpt)} total keys, {len(wn_ckpt_keys)} weight_norm related")
+    else:
+        print("[weight_norm] no checkpoint; using heuristic fallbacks for all pairs")
+
+    n_v_ckpt = n_v_kaiming = n_g_ckpt = n_g_recomputed = 0
+    total_pairs = 0
+
+    for base, pair in wn_params.items():
+        if "0" not in pair or "1" not in pair:
+            continue
+        total_pairs += 1
+        name0, p0 = pair["0"]
+        name1, p1 = pair["1"]
+
+        # --- Restore original1 (v, direction vector) from checkpoint unconditionally ---
+        ckpt_v = _find_in_ckpt(ckpt, name1, tuple(p1.shape)) if ckpt is not None else None
+        if ckpt_v is not None:
+            with torch.no_grad():
+                p1.copy_(ckpt_v.to(dtype=p1.dtype, device=p1.device))
+            n_v_ckpt += 1
+        else:
+            # Fallback: only re-init if clearly broken (NaN / zero / zero rows)
+            has_nan1 = torch.isnan(p1).any().item()
+            is_zero1 = (not has_nan1) and p1.norm().item() < 1e-8
+            if not has_nan1 and not is_zero1 and p1.ndim >= 2:
+                row_norms = p1.detach().float().norm(dim=list(range(1, p1.ndim)))
+                is_zero1 = is_zero1 or (row_norms < 1e-8).any().item()
+            if has_nan1 or is_zero1:
+                with torch.no_grad():
+                    _kaiming_init(p1)
+                print(f"[weight_norm]   {name1} → Kaiming fallback (no ckpt entry)")
+                n_v_kaiming += 1
+
+        # --- Restore original0 (g, per-channel magnitude) from checkpoint unconditionally ---
+        ckpt_g = _find_in_ckpt(ckpt, name0, tuple(p0.shape)) if ckpt is not None else None
+        ckpt_g_sane = (
+            ckpt_g is not None
+            and not torch.isnan(ckpt_g).any().item()
+            and float(ckpt_g.float().abs().max()) <= _G_MAX_SANE
+        )
+        if ckpt_g_sane:
+            with torch.no_grad():
+                p0.copy_(ckpt_g.to(dtype=p0.dtype, device=p0.device))
+            n_g_ckpt += 1
+        else:
+            # Fallback: recompute from the (now-correct) v
+            has_nan0 = torch.isnan(p0).any().item()
+            has_zero0 = (not has_nan0) and p0.norm().item() < 1e-8
+            is_oversized0 = (not has_nan0) and float(p0.detach().float().abs().max()) > _G_MAX_SANE
+            if has_nan0 or has_zero0 or is_oversized0:
+                norm_dims = [d for d in range(p1.ndim) if d != 0]
+                new_g = p1.detach().norm(dim=norm_dims, keepdim=True) if norm_dims else p1.detach().abs().clamp(min=1e-8)
+                with torch.no_grad():
+                    p0.copy_(new_g.to(dtype=p0.dtype, device=p0.device))
+                reason = "NaN" if has_nan0 else ("zero" if has_zero0 else "oversized")
+                print(f"[weight_norm]   {name0} → recomputed norm (no sane ckpt entry, was {reason})")
+                n_g_recomputed += 1
+
+    print(f"[weight_norm] original1: {n_v_ckpt}/{total_pairs} from checkpoint, {n_v_kaiming} Kaiming fallback")
+    print(f"[weight_norm] original0: {n_g_ckpt}/{total_pairs} from checkpoint, {n_g_recomputed} recomputed fallback")
+
+    repaired = n_v_ckpt + n_v_kaiming + n_g_ckpt + n_g_recomputed
+
+    # --- Also unconditionally restore PReLU alphas and other non-parametrized activations ---
+    # HF MISSING-key handling corrupts these to large values (e.g. 3.5e13 or 4e24).
+    _PRELU_MAX_SANE = 1e3
+    n_prelu_ckpt = n_prelu_fallback = 0
+    for name, param in model.named_parameters():
+        if "parametrizations" in name:
+            continue
+        if not ("activation" in name and "weight" in name):
+            continue
+        ckpt_val = _find_in_ckpt(ckpt, name, tuple(param.shape)) if ckpt is not None else None
+        ckpt_prelu_ok = (
+            ckpt_val is not None
+            and not torch.isnan(ckpt_val).any().item()
+            and not torch.isinf(ckpt_val).any().item()
+            and float(ckpt_val.float().abs().max()) <= _PRELU_MAX_SANE
+        )
+        if ckpt_prelu_ok:
+            with torch.no_grad():
+                param.copy_(ckpt_val.to(dtype=param.dtype, device=param.device))
+            n_prelu_ckpt += 1
+        else:
+            # Fallback only if clearly broken
+            max_val = float(param.detach().float().abs().max())
+            if torch.isnan(param).any().item() or torch.isinf(param).any().item() or max_val > _PRELU_MAX_SANE:
+                with torch.no_grad():
+                    param.fill_(0.25)
+                print(f"[weight_norm]   {name} → 0.25 fallback (no sane ckpt entry, was {max_val:.4e})")
+                n_prelu_fallback += 1
+
+    if n_prelu_ckpt or n_prelu_fallback:
+        print(f"[weight_norm] PReLU: {n_prelu_ckpt} from checkpoint, {n_prelu_fallback} fallback")
+    repaired += n_prelu_ckpt + n_prelu_fallback
+    return repaired
+
+
+def reload_scalar_model_from_checkpoint(model: torch.nn.Module, checkpoint_path: str | None = None) -> int:
+    """Reload ALL scalar_model parameters from checkpoint, fixing HuggingFace corruption.
+
+    HuggingFace's from_pretrained reinitializes parameters accessible via the
+    _scalar_decode_wrapper.scalar_model.* path (which are the same tensors as
+    scalar_model.*) because those keys are missing from the checkpoint.  This
+    overwrites correctly-loaded values with zeros/random noise, corrupting biases,
+    weight_norm parameters, PReLU alphas, and regular conv weights.
+
+    This function does a complete parameter reload via load_state_dict, restoring
+    every scalar_model parameter from the checkpoint in one pass.
+
+    Returns the number of parameters successfully restored.
+    """
+    ckpt = _load_checkpoint(checkpoint_path) if checkpoint_path else None
+    if ckpt is None:
+        print("[scalar_model] No checkpoint found; skipping full parameter reload.")
+        return 0
+
+    prefix = "scalar_model."
+    scalar_dict = {k[len(prefix):]: v for k, v in ckpt.items() if k.startswith(prefix)}
+    if not scalar_dict:
+        print("[scalar_model] No scalar_model.* keys in checkpoint; falling back to weight_norm repair.")
+        return repair_weight_norm_zeros(model, checkpoint_path)
+
+    device = next(model.parameters()).device
+    dtype = next(model.parameters()).dtype
+    scalar_dict_device = {
+        k: (v.to(device=device, dtype=dtype) if v.is_floating_point() else v.to(device=device))
+        for k, v in scalar_dict.items()
+    }
+
+    missing_keys, unexpected_keys = model.load_state_dict(scalar_dict_device, strict=False)
+    restored = len(scalar_dict) - len(missing_keys)
+    print(f"[scalar_model] Restored {restored}/{len(scalar_dict)} params from checkpoint")
+    if missing_keys:
+        print(f"[scalar_model] {len(missing_keys)} params not in checkpoint (kept as-is): {missing_keys[:3]}{'...' if len(missing_keys) > 3 else ''}")
+    return restored
 
 
 class ScalarDecodeWrapper(torch.nn.Module):
@@ -212,9 +495,9 @@ class HeartCodec(PreTrainedModel):
         self,
         codes,
         duration=29.76,
-        num_steps=10,
+        num_steps=20,
         disable_progress=False,
-        guidance_scale=1.25,
+        guidance_scale=1.5,
     ):
         codes = codes.unsqueeze(0).to(self.device)
         first_latent = torch.randn(
@@ -312,7 +595,7 @@ class HeartCodec(PreTrainedModel):
                 latent.shape[0] * 2, latent.shape[2], latent.shape[3]
             )
             cur_output = (
-                self._scalar_decode_wrapper(latent.transpose(1, 2)).squeeze(0).squeeze(1)
+                self.scalar_model.decode(latent.transpose(1, 2)).squeeze(0).squeeze(1)
             )  # 1 512 256
 
             cur_output = cur_output[:, 0:min_samples].detach().cpu()  # B, T

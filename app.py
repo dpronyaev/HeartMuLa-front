@@ -6,7 +6,7 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, List, Optional, Tuple
 
 try:
     import spaces
@@ -25,6 +25,13 @@ import gradio as gr
 import torch
 from huggingface_hub import hf_hub_download, snapshot_download
 
+# Pre-import pyarrow before modifying sys.path to avoid WinError 6714
+# (pyarrow.lib initialization scans sys.path dirs using a Windows API that
+# fails on this project's heartlib/src path when it hasn't been cached yet)
+try:
+    import pyarrow  # noqa: F401
+except ImportError:
+    pass
 
 APP_ROOT = Path(__file__).resolve().parent
 HEARTLIB_SRC = APP_ROOT / "heartlib" / "src"
@@ -76,6 +83,35 @@ MODEL_LOCK = threading.Lock()
 PIPELINE_LOCK = threading.Lock()
 PIPELINE_CACHE: Dict[Tuple[str, str], HeartMuLaGenPipeline] = {}
 _RUNTIME_PREPARED = False
+
+GENRES = [
+    "indie pop", "pop", "rock", "R&B", "hip hop",
+    "jazz", "classical", "folk", "electronic", "country",
+    "metal", "blues", "soul", "funk",
+]
+
+VOCAL_OPTIONS = ["female", "male", "—"]
+
+MOOD_TAGS = [
+    "emotional", "energetic", "calm", "melancholic", "uplifting",
+    "dark", "playful", "romantic", "dreamy", "powerful",
+]
+
+INSTRUMENT_TAGS = [
+    "piano", "guitar", "drums", "bass", "strings",
+    "synth", "trumpet", "saxophone", "violin",
+]
+
+DESCRIPTOR_TAGS = [
+    "silky", "raw", "cinematic", "acoustic", "electric",
+    "night", "memories", "summer", "anthemic",
+]
+
+_DEFAULT_VOCAL = "female"
+_DEFAULT_GENRE = "indie pop"
+_DEFAULT_MOODS: List[str] = ["emotional"]
+_DEFAULT_INSTRUMENTS: List[str] = ["piano"]
+_DEFAULT_DESCRIPTORS: List[str] = ["night", "silky", "memories"]
 
 
 def _default_cache_root() -> Path:
@@ -229,6 +265,8 @@ def _run_generation(
     temperature: float,
     topk: int,
     cfg_scale: float,
+    codec_num_steps: int,
+    codec_guidance_scale: float,
     progress=gr.Progress(track_tqdm=True),
 ):
     pipeline = get_pipeline(Path(model_dir))
@@ -249,6 +287,8 @@ def _run_generation(
             topk=topk,
             temperature=temperature,
             cfg_scale=cfg_scale,
+            codec_num_steps=codec_num_steps,
+            codec_guidance_scale=codec_guidance_scale,
         )
 
     return output_path
@@ -261,6 +301,8 @@ def generate_music(
     temperature: float,
     topk: int,
     cfg_scale: float,
+    codec_num_steps: int,
+    codec_guidance_scale: float,
     progress=gr.Progress(track_tqdm=True),
 ):
     if not lyrics.strip():
@@ -284,7 +326,27 @@ def generate_music(
         temperature,
         topk,
         cfg_scale,
+        codec_num_steps,
+        codec_guidance_scale,
     )
+
+
+def build_tags_from_selection(
+    genre: Optional[str],
+    vocal: str,
+    moods: List[str],
+    instruments: List[str],
+    descriptors: List[str],
+) -> str:
+    parts: List[str] = []
+    if vocal and vocal != "—":
+        parts.append(vocal)
+    if genre:
+        parts.append(genre)
+    parts.extend(moods or [])
+    parts.extend(instruments or [])
+    parts.extend(descriptors or [])
+    return ",".join(parts)
 
 
 DEFAULT_LYRICS = _read_text(
@@ -319,16 +381,49 @@ with gr.Blocks(title="HeartMuLa ZeroGPU Demo") as demo:
         with gr.Column(scale=1):
             lyrics_input = gr.Textbox(
                 label="Lyrics",
-                lines=18,
+                lines=12,
                 value=DEFAULT_LYRICS,
                 placeholder="Use structured sections such as [Verse], [Chorus], [Bridge].",
             )
+
+            with gr.Group():
+                with gr.Row():
+                    genre_input = gr.Dropdown(
+                        choices=GENRES,
+                        label="Genre",
+                        value=_DEFAULT_GENRE,
+                        allow_custom_value=True,
+                        scale=2,
+                    )
+                    vocal_input = gr.Radio(
+                        choices=VOCAL_OPTIONS,
+                        label="Vocal",
+                        value=_DEFAULT_VOCAL,
+                        scale=1,
+                    )
+                mood_input = gr.CheckboxGroup(
+                    choices=MOOD_TAGS,
+                    label="Mood",
+                    value=_DEFAULT_MOODS,
+                )
+                instrument_input = gr.CheckboxGroup(
+                    choices=INSTRUMENT_TAGS,
+                    label="Instruments",
+                    value=_DEFAULT_INSTRUMENTS,
+                )
+                descriptor_input = gr.CheckboxGroup(
+                    choices=DESCRIPTOR_TAGS,
+                    label="Style",
+                    value=_DEFAULT_DESCRIPTORS,
+                )
+
             tags_input = gr.Textbox(
                 label="Tags",
                 value=DEFAULT_TAGS,
                 placeholder="female,indie pop,piano,emotional,night,silky,memories",
-                info="Comma-separated tags without spaces for best compatibility.",
+                info="Comma-separated tags. Auto-filled by the selectors above; you can also edit directly.",
             )
+
             with gr.Accordion("Generation Settings", open=False):
                 max_duration_input = gr.Slider(
                     minimum=30,
@@ -353,16 +448,38 @@ with gr.Blocks(title="HeartMuLa ZeroGPU Demo") as demo:
                 )
                 cfg_scale_input = gr.Slider(
                     minimum=1.0,
-                    maximum=3.0,
-                    value=1.5,
+                    maximum=7.0,
+                    value=2.5,
                     step=0.1,
                     label="CFG Scale",
+                )
+                codec_num_steps_input = gr.Slider(
+                    minimum=5,
+                    maximum=50,
+                    value=20,
+                    step=1,
+                    label="Codec Steps (flow matching quality)",
+                )
+                codec_guidance_scale_input = gr.Slider(
+                    minimum=1.0,
+                    maximum=3.0,
+                    value=1.5,
+                    step=0.05,
+                    label="Codec Guidance Scale",
                 )
 
             generate_button = gr.Button("Generate Music", variant="primary")
 
         with gr.Column(scale=1):
             audio_output = gr.Audio(label="Generated Audio", type="filepath")
+
+    _tag_builder_inputs = [genre_input, vocal_input, mood_input, instrument_input, descriptor_input]
+    for _component in _tag_builder_inputs:
+        _component.change(
+            fn=build_tags_from_selection,
+            inputs=_tag_builder_inputs,
+            outputs=tags_input,
+        )
 
     generate_button.click(
         fn=generate_music,
@@ -373,6 +490,8 @@ with gr.Blocks(title="HeartMuLa ZeroGPU Demo") as demo:
             temperature_input,
             topk_input,
             cfg_scale_input,
+            codec_num_steps_input,
+            codec_guidance_scale_input,
         ],
         outputs=audio_output,
     )
